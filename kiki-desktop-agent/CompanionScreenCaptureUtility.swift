@@ -87,13 +87,21 @@ enum CompanionScreenCaptureUtility {
 
     private static let millisecondsBetweenSettleChecks = 250
 
+    /// A posted event returns before the app receiving it has even begun to react, so the first capture
+    /// can land on the frame before the click. A short wait lets the press register before the settle
+    /// checks start; without it the first pair of captures match byte for byte and the loop exits on the
+    /// old screen.
+    private static let millisecondsToLetTheClickRegister = 250
+
     /// Captures every connected display once the screen has stopped changing.
     ///
     /// A posted event returns long before the app receiving it has redrawn, so a capture taken
     /// straight away shows the screen *before* kiki's own last click and the model answers from
-    /// elements that are gone. Two captures matching byte for byte answer "has the screen finished
-    /// reacting"; the later of the pair is the one sent.
+    /// elements that are gone. A short wait for the press to register, then two captures matching
+    /// byte for byte answer "has the screen finished reacting"; the later of the pair is the one sent.
     static func captureAllScreensAsJPEGOnceTheScreenHasSettled() async throws -> [CompanionScreenCapture] {
+        try await Task.sleep(for: .milliseconds(millisecondsToLetTheClickRegister))
+
         var capturedScreens = try await captureAllScreensAsJPEG(savingCaptures: false)
         var millisecondsWaited = 0
 
