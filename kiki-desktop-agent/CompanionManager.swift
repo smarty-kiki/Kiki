@@ -367,6 +367,21 @@ final class CompanionManager: ObservableObject {
     /// The `[LOOK]` marker, which is what makes this a loop rather than one reply.
     private var hasTheModelAskedToLookAgain = false
 
+    /// The user's own words for the whole turn. `transcriptOfTheTurnBeingAnswered` moves on to each
+    /// step's report of the last actions; the goal check at the turn's end compares against this.
+    private var userPromptThatStartedTheTurnBeingAnswered = ""
+
+    /// Whether any action of any step of this turn reached the screen. A turn that only talked was a
+    /// question answered in words, and a goal check has no state to verify.
+    private var didAnyActionOfTheTurnReachTheScreen = false
+
+    /// The check runs beside the turn's steps but is not one: held so a replaced turn can cancel it.
+    /// While it is out the turn reads as still working, and the teardown that sets it back schedules
+    /// the state to settle again.
+    private var goalCompletionCheckTask: Task<Void, Never>? {
+        didSet { settleVoiceState() }
+    }
+
     /// The terminal gets absolute snapshots, not deltas, so without this the reply would appear to
     /// shrink at every step boundary.
     private var spokenTextOfTheStepsBeforeTheOneInProgress = ""
@@ -2053,6 +2068,11 @@ final class CompanionManager: ObservableObject {
         case .nothing: break
         }
 
+        // While the goal check is out the turn is still working, whatever the voice has finished doing:
+        // the answer may take another step, and a panel that went idle for the check would come back
+        // to processing a moment later.
+        if goalCompletionCheckTask != nil { return .processing }
+
         guard isProducingAReply else { return .idle }
         // Held until the reply is actually heard, because a segment may have been handed over and still be
         // waiting on its own synthesis. A silent turn never hears anything, so it leaves this state when a segment is reached instead.
@@ -2677,6 +2697,11 @@ final class CompanionManager: ObservableObject {
         numberOfStepsStartedInTheTurnBeingAnswered = 0
         spokenTextOfTheStepsBeforeTheOneInProgress = ""
         hasClosedOutTheTurnBeingAnswered = false
+        userPromptThatStartedTheTurnBeingAnswered = transcript
+        didAnyActionOfTheTurnReachTheScreen = false
+        // A check still reading for the turn this one replaces would report on a goal nobody is working on.
+        goalCompletionCheckTask?.cancel()
+        goalCompletionCheckTask = nil
         // After the history write above, which files the previous reply under the identifier of the
         // turn it belonged to.
         turnIdentifierOfTheTurnBeingAnswered = UUID()
@@ -2826,6 +2851,8 @@ final class CompanionManager: ObservableObject {
     /// overlay out after a second. Cancelled when the user starts another interaction.
     private func scheduleTransientHideIfNeeded() {
         guard !isKikiCursorEnabled && isOverlayVisible else { return }
+        // A goal check still out may take another step; the overlay is what that step is written against.
+        guard goalCompletionCheckTask == nil else { return }
 
         transientHideTask?.cancel()
         transientHideTask = Task {
@@ -3673,8 +3700,7 @@ final class CompanionManager: ObservableObject {
         else { return }
 
         guard shouldTheTurnTakeAnotherStep else {
-            stepInProgress.hasBeenClosedOut = true
-            closeOutTheTurnBeingAnswered()
+            startTheGoalCompletionCheckAndEndOrTakeAnotherStep()
             return
         }
 
@@ -3698,6 +3724,88 @@ final class CompanionManager: ObservableObject {
                 sentencesSayingWhatTheyDid: stepInProgress.sentencesSayingWhatTheActionDid
             )
         )
+    }
+
+    /// The step ended without another one following it — the model stopped, asked for a look nothing
+    /// would change, or the ceiling was reached — so the turn is about to end as the model believes it
+    /// should. Asked before the turn is closed out: a check that says the goal fell short takes another
+    /// step instead of letting a half-finished errand end as a reply.
+    ///
+    /// The check is skipped for a turn that only talked — a question answered in words has no state to
+    /// verify — and once the step ceiling has been reached, where the turn ends by rule rather than by
+    /// the model's own judgement.
+    private func startTheGoalCompletionCheckAndEndOrTakeAnotherStep() {
+        guard didAnyActionOfTheTurnReachTheScreen,
+              numberOfStepsStartedInTheTurnBeingAnswered < Self.maximumStepsInTheTurnBeingAnswered
+        else {
+            endTheTurnBeingAnswered()
+            return
+        }
+
+        // What the step said was the turn's last word, but whether the errand is done is a question
+        // about the user's goal rather than about that step. The history holds the turn's earlier
+        // steps too, so the check reads the whole turn rather than its last sentence.
+        let userPromptThatStartedTheTurn = userPromptThatStartedTheTurnBeingAnswered
+        let recordOfWhatTheTurnDid = conversationHistory
+            .filter { $0.turnIdentifier == turnIdentifierOfTheTurnBeingAnswered }
+            .map { "助手：\($0.assistantResponse)" }
+            .joined(separator: "\n\n")
+
+        // The step is claimed here rather than where the check answers: while it is out, the other
+        // finishers still call this, and an unclaimed step would start a second check over the first
+        // one's answer.
+        let stepIdentifierReportingBack = turnIdentifierOfTheReplyBeingStreamed
+        stepInProgress.hasBeenClosedOut = true
+        goalCompletionCheckTask = Task {
+            let hasTheTurnAchievedTheUsersGoal: Bool
+            do {
+                hasTheTurnAchievedTheUsersGoal = try await self.deepSeekAPI.hasTheTurnAchievedTheUsersGoal(
+                    userPromptThatStartedTheTurn: userPromptThatStartedTheTurn,
+                    recordOfWhatTheTurnDid: recordOfWhatTheTurnDid
+                )
+            } catch {
+                // A network error is no ground for driving the user's screen: unchecked, the answer
+                // is "met" and the turn ends as it would have without a check.
+                print("Goal completion check failed: \(error)")
+                hasTheTurnAchievedTheUsersGoal = true
+            }
+
+            // A check that finishes after its turn was replaced certifies a goal nobody is working on.
+            guard !Task.isCancelled, self.isStillTheStepIdentifiedBy(stepIdentifierReportingBack) else { return }
+            self.goalCompletionCheckTask = nil
+
+            guard hasTheTurnAchievedTheUsersGoal else {
+                print("Goal check says the turn fell short — taking another step")
+                let spokenTextOfTheStepThatJustEnded = self.spokenTextOfTheStepInProgress
+                if !spokenTextOfTheStepThatJustEnded.isEmpty {
+                    self.spokenTextOfTheStepsBeforeTheOneInProgress += spokenTextOfTheStepThatJustEnded + "\n\n"
+                }
+                self.askTheModelForTheNextStepOfTheTurn(
+                    prompt: Self.promptForTheStepAfterTheGoalWasNotMet(
+                        userPromptThatStartedTheTurn: userPromptThatStartedTheTurn
+                    )
+                )
+                return
+            }
+
+            self.endTheTurnBeingAnswered()
+            // The hide the check kept from being scheduled while it was out: the turn is over now.
+            self.scheduleTransientHideIfNeeded()
+        }
+    }
+
+    /// The step that follows a check saying the goal was not met. Marked the way a step after the model's
+    /// own actions is, so the model knows the picture is current and the user did not speak again. The
+    /// model is told what was asked rather than a verdict word, and left to name what it is missing.
+    private static func promptForTheStepAfterTheGoalWasNotMet(
+        userPromptThatStartedTheTurn: String
+    ) -> String {
+        "（检查：用户要的「\(userPromptThatStartedTheTurn)」还没做完。看现在的截图，接着做；真卡住了就说清卡在哪，别硬试。）"
+    }
+
+    private func endTheTurnBeingAnswered() {
+        stepInProgress.hasBeenClosedOut = true
+        closeOutTheTurnBeingAnswered()
     }
 
     /// Read freshly rather than off a stored copy: the passes the early-out skipped are exactly the chunks
@@ -3730,6 +3838,8 @@ final class CompanionManager: ObservableObject {
     private func closeOutTheTurnBeingAnswered() {
         guard !hasClosedOutTheTurnBeingAnswered else { return }
         hasClosedOutTheTurnBeingAnswered = true
+        goalCompletionCheckTask?.cancel()
+        goalCompletionCheckTask = nil
 
         // The round stops running here, and its last step is already on the record — so the prompt is
         // nothing, there being no longer a request this reading is taken ahead of.
@@ -4330,6 +4440,10 @@ final class CompanionManager: ObservableObject {
     /// - Parameter settlingTheVoiceState: False for `beginStreamingReply`; its caller already armed the turn's facts, and clearing them here would put the spinner out.
     private func abandonSpeakingReply(settlingTheVoiceState: Bool = true) {
         isSpeakingReply = false
+        // A goal check still waiting is waiting for a turn that is being written off, and would take
+        // a step for it once it answered.
+        goalCompletionCheckTask?.cancel()
+        goalCompletionCheckTask = nil
         // Except when a new reply is being armed, where the writes below belong to that reply.
         if settlingTheVoiceState {
             // A reply written off will never report a first sound, and nothing else would ever clear a
@@ -4753,6 +4867,7 @@ final class CompanionManager: ObservableObject {
         stepInProgress.numberOfActionsThatHaveReportedBack += 1
         stepInProgress.sentencesSayingWhatTheActionDid.append(sentence)
         stepInProgress.didAnyActionReachTheScreen = stepInProgress.didAnyActionReachTheScreen || didItReachTheScreen
+        didAnyActionOfTheTurnReachTheScreen = didAnyActionOfTheTurnReachTheScreen || didItReachTheScreen
 
         // The last of them, and the tour may have run out of stops long ago: an action outliving the
         // arrival can be the only thing still running.

@@ -256,6 +256,102 @@ class DeepSeekAPI {
         return (text: accumulatedResponseText, duration: duration)
     }
 
+    /// Asks whether a turn achieved what the user asked for, judged by the prompt that started it and the
+    /// spoken record of what the turn did. One word back rather than a stream: nothing is spoken from this
+    /// reply, and one the code cannot read ends the turn as the model first meant it to.
+    func hasTheTurnAchievedTheUsersGoal(
+        userPromptThatStartedTheTurn: String,
+        recordOfWhatTheTurnDid: String
+    ) async throws -> Bool {
+        guard let apiKey = apiKeyStore.apiKey else {
+            throw DeepSeekAPIError.missingAPIKey
+        }
+
+        var request = URLRequest(url: apiURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 120
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "max_tokens": Self.maximumGoalCheckOutputTokens,
+            "messages": [
+                ["role": "system", "content": Self.goalCompletionSystemPrompt],
+                ["role": "user", "content": """
+                The user asked: \(userPromptThatStartedTheTurn)
+
+                What the turn did and said: \(recordOfWhatTheTurnDid)
+                """]
+            ]
+        ])
+
+        let (responseBody, response) = try await session.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NSError(
+                domain: "DeepSeekAPI",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response"]
+            )
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw NSError(
+                domain: "DeepSeekAPI",
+                code: httpResponse.statusCode,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Goal check error (\(httpResponse.statusCode)): "
+                    + (String(data: responseBody, encoding: .utf8) ?? "")]
+            )
+        }
+
+        // The non-streaming shape of the same reply: one assembled message rather than deltas.
+        guard let payload = try? JSONSerialization.jsonObject(with: responseBody) as? [String: Any],
+              let choices = payload["choices"] as? [[String: Any]],
+              let firstChoice = choices.first,
+              let message = firstChoice["message"] as? [String: Any],
+              let answer = message["content"] as? String else {
+            throw NSError(
+                domain: "DeepSeekAPI",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Goal check returned no answer"]
+            )
+        }
+
+        return Self.hasTheAnswerSaidTheGoalWasMet(answer)
+    }
+
+    /// The check answers one word, and anything but a plain "no" ends the turn: a reply this code cannot
+    /// read ends the turn as the model first meant it to, rather than driving the user's screen on a guess.
+    private static func hasTheAnswerSaidTheGoalWasMet(_ answer: String) -> Bool {
+        let normalizedAnswer = answer
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+            .lowercased()
+        return normalizedAnswer != "no"
+    }
+
+    /// One word, so the check costs a fraction of a step and cannot ramble into a second answer.
+    private static let maximumGoalCheckOutputTokens = 16
+
+    /// The question behind every goal check: compare the turn against the user's own words, and separate a
+    /// reply that stopped halfway from one that finished the errand. A "no" costs the user another step, so
+    /// it takes an answer that visibly falls short; a turn that ended on a question keeps its answer
+    /// rather than being driven on.
+    private static let goalCompletionSystemPrompt = """
+    You judge whether a finished turn of work achieved the user's goal. You are given the user's own \
+    prompt that started the turn, and the record of what the turn did and said to the user.
+
+    Answer with exactly one word: yes or no.
+
+    Answer no only when the user asked for something to be done and the record visibly falls short of \
+    it — the turn stopped partway, left a step it announced undone, or answered a request to act with \
+    no action taken. Answer yes when the request was a question, when the errand is complete, when the \
+    turn ended on a question or a choice the user must make, when the turn plainly ran into a block it \
+    explained to the user (a missing permission, an app that would not respond, an element it could not \
+    find), and when the record is too ambiguous to call it unfinished. Never answer no on a guess.
+    """
+
     /// Compresses a stretch of a conversation into a short summary of it.
     ///
     /// Not streamed: nothing is spoken from a summary and nothing is shown arriving. `existingSummary`
